@@ -16,6 +16,7 @@
 #define LOCAL_POS_PTR       0x00A33120
 #define AMMO_BASE_OFFSET    0x17F110
 #define HEALTH_BASE_OFFSET  0x17E0A8
+#define OFFSET_LOCALPLAYER  0x18AC00
 
 typedef struct { float x,y,z; } vec3;
 typedef struct { float m[16]; } mat4;
@@ -28,10 +29,12 @@ int screenW, screenH;
 int ESP_ENABLED = 1;
 int AIMBOT_ENABLED = 0;
 int SHOW_FOV = 0;
+int TELEPORT_CLICKED = 0;
+DWORD teleport_timer = 0;
 
 float FOV_SIZE = 150.0f;
 float AIM_FOV = 100.0f;
-float AIM_OFFSET_Y = 11.0f;
+float AIM_OFFSET_Y = 11.7f;
 
 int guiDragging = 0;
 POINT dragStart;
@@ -43,6 +46,15 @@ int ammo_clicked = 0;
 int health_clicked = 0;
 DWORD ammo_timer = 0;
 DWORD health_timer = 0;
+
+// Fly hack variables
+int FLY_ENABLED = 0;
+DWORD gravity_patch_addr = 0;
+BYTE original_gravity_bytes[6];
+BYTE nop_bytes[6] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+
+// Frozen height adjustment (like Cheat Engine freeze)
+float FROZEN_HEIGHT = 4.5f;  // Initial frozen Z position
 
 DWORD get_pid(const char* n) {
     PROCESSENTRY32 p = { sizeof(p) };
@@ -74,6 +86,8 @@ vec3  rpmV(DWORD a) { vec3 v;  ReadProcessMemory(hProc, (void*)a, &v, sizeof(v),
 mat4  rpmM(DWORD a) { mat4 m;  ReadProcessMemory(hProc, (void*)a, &m, sizeof(m), 0); return m; }
 void  wpmV(DWORD a, vec3 v) { WriteProcessMemory(hProc, (void*)a, &v, sizeof(v), 0); }
 void  wpmI(DWORD a, int v) { WriteProcessMemory(hProc, (void*)a, &v, 4, 0); }
+void  wpmF(DWORD a, float v) { WriteProcessMemory(hProc, (void*)a, &v, 4, 0); }
+float rpmF(DWORD a) { float v; ReadProcessMemory(hProc, (void*)a, &v, 4, 0); return v; }
 
 vec3 get_local_pos() { return rpmV(LOCAL_POS_PTR); }
 
@@ -155,6 +169,67 @@ DWORD find_best_target() {
     }
     
     return bestTarget;
+}
+
+int find_enemy_in_crosshair() {
+    DWORD el = rpmD(base + OFFSET_ENTITYLIST);
+    int cnt  = rpmI(base + OFFSET_PLAYERCOUNT);
+    if(!el || cnt < 2) return -1;
+
+    mat4 vm = rpmM(base + OFFSET_VIEWMATRIX);
+    int cx = screenW/2, cy = screenH/2;
+
+    for(int i=1;i<cnt;i++){
+        DWORD e = rpmD(el + i*4);
+        if(!e || rpmI(e+OFFSET_HEALTH)<=0) continue;
+
+        vec3 pos=rpmV(e+OFFSET_POS);
+        vec3 head=pos; head.z+=4.8f;
+        vec3 foot=pos; foot.z-=4.8f;
+        vec3 shd,sft;
+
+        if(!w2s(head,&shd,&vm) || !w2s(foot,&sft,&vm)) continue;
+
+        float h=sft.y-shd.y, w=h*0.5f;
+        if(cx>=shd.x-w/2 && cx<=shd.x+w/2 &&
+           cy>=shd.y       && cy<=shd.y+h)
+            return i;
+    }
+    return -1;
+}
+
+void teleport_me_to_enemy(int idx) {
+    DWORD el = rpmD(base + OFFSET_ENTITYLIST);
+    DWORD e  = rpmD(el + idx*4);
+    if(!e) return;
+
+    vec3 enemyPos = rpmV(e + OFFSET_POS);
+    mat4 vm = rpmM(base + OFFSET_VIEWMATRIX);
+
+    vec3 fwd = { vm.m[2], vm.m[6], vm.m[10] };
+    float len = sqrtf(fwd.x*fwd.x + fwd.y*fwd.y + fwd.z*fwd.z);
+    if(len < 0.01f) return;
+    fwd.x/=len; fwd.y/=len; fwd.z/=len;
+
+    vec3 tp = enemyPos;
+    tp.x -= fwd.x * 3.5f;
+    tp.y -= fwd.y * 3.5f;
+    tp.z += 1.5f;
+
+    DWORD lp = rpmD(base + OFFSET_LOCALPLAYER);
+    if(!lp) return;
+
+    wpmV(lp + OFFSET_POS, tp);
+}
+
+void teleport_once() {
+    if (TELEPORT_CLICKED) {
+        int target = find_enemy_in_crosshair();
+        if(target != -1) {
+            teleport_me_to_enemy(target);
+        }
+        if (GetTickCount() - teleport_timer > 500) TELEPORT_CLICKED = 0;
+    }
 }
 
 void aimbot() {
@@ -256,21 +331,112 @@ void esp() {
     }
 }
 
-// ================= AMMO/HEALTH HACK FUNCTIONS =================
-
 DWORD resolve_ammo() {
     DWORD addr = base + AMMO_BASE_OFFSET;
-    addr = rpmD(addr);          // deref1
-    addr = rpmD(addr + 0x0);    // deref2
-    addr += 0x140;              // final offset
+    addr = rpmD(addr);
+    addr = rpmD(addr + 0x0);
+    addr += 0x140;
     return addr;
 }
 
 DWORD resolve_health() {
     DWORD addr = base + HEALTH_BASE_OFFSET;
-    addr = rpmD(addr);          // deref1
-    addr += 0xEC;               // final offset
+    addr = rpmD(addr);
+    addr += 0xEC;
     return addr;
+}
+
+DWORD find_gravity_instruction() {
+    // Scan for gravity pattern in ac_client.exe
+    // Common gravity pattern: "fld dword ptr [XXXX]" or "fmul dword ptr [XXXX]"
+    // This is a simplified pattern for AssaultCube
+    
+    DWORD module_base = base;
+    DWORD module_size = 0x100000; // 1MB scan
+    
+    BYTE gravity_pattern1[] = {0xD9, 0x05}; // fld dword ptr [addr]
+    BYTE gravity_pattern2[] = {0xD8, 0x0D}; // fmul dword ptr [addr]
+    
+    BYTE* buffer = (BYTE*)malloc(module_size);
+    if (!buffer) return 0;
+    
+    ReadProcessMemory(hProc, (void*)module_base, buffer, module_size, NULL);
+    
+    for (DWORD i = 0; i < module_size - sizeof(gravity_pattern1); i++) {
+        if (memcmp(buffer + i, gravity_pattern1, sizeof(gravity_pattern1)) == 0) {
+            free(buffer);
+            return module_base + i;
+        }
+    }
+    
+    free(buffer);
+    return 0;
+}
+
+void enable_fly_hack() {
+    if (!gravity_patch_addr) {
+        gravity_patch_addr = find_gravity_instruction();
+        if (!gravity_patch_addr) {
+            // Don't show error, just use position freezing
+            return;
+        }
+        
+        // Read original bytes
+        ReadProcessMemory(hProc, (void*)gravity_patch_addr, original_gravity_bytes, 6, NULL);
+    }
+    
+    // Patch with NOPs (disable gravity)
+    WriteProcessMemory(hProc, (void*)gravity_patch_addr, nop_bytes, 6, NULL);
+}
+
+void disable_fly_hack() {
+    if (gravity_patch_addr) {
+        // Restore original gravity instruction
+        WriteProcessMemory(hProc, (void*)gravity_patch_addr, original_gravity_bytes, 6, NULL);
+    }
+}
+
+// NEW: Function to adjust frozen height with J/K keys
+void adjust_frozen_height() {
+    static int lastKeyJState = 0;
+    static int lastKeyKState = 0;
+    
+    // 'J' key = 0x4A, 'K' key = 0x4B
+    int currentKeyJState = (GetAsyncKeyState(0x4A) & 0x8000) ? 1 : 0; // J key
+    int currentKeyKState = (GetAsyncKeyState(0x4B) & 0x8000) ? 1 : 0; // K key
+    
+    // Decrease height with 'J' key (go lower)
+    if (currentKeyJState && !lastKeyJState) {
+        FROZEN_HEIGHT -= 1.0f;  // Decrease by 1 unit
+        if (FROZEN_HEIGHT < 0.0f) {
+            FROZEN_HEIGHT = 0.0f;  // Don't go below ground
+        }
+    }
+    
+    // Increase height with 'K' key (go higher)
+    if (currentKeyKState && !lastKeyKState) {
+        FROZEN_HEIGHT += 1.0f;  // Increase by 1 unit
+    }
+    
+    lastKeyJState = currentKeyJState;
+    lastKeyKState = currentKeyKState;
+}
+
+// Freeze player at specific Z position (like Cheat Engine)
+void freeze_position_hack() {
+    if (!FLY_ENABLED) return;
+    
+    DWORD local_player = rpmD(base + OFFSET_LOCALPLAYER);
+    if (!local_player) return;
+    
+    // Get current position
+    vec3 pos = rpmV(local_player + OFFSET_POS);
+    
+    // Freeze Z position at FROZEN_HEIGHT
+    pos.z = FROZEN_HEIGHT;
+    
+    // Write frozen position (always, every frame)
+    wpmV(local_player + OFFSET_POS, pos);
 }
 
 void write_ammo_once() {
@@ -314,7 +480,6 @@ LRESULT CALLBACK GuiProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int x = LOWORD(lParam);
         int y = HIWORD(lParam);
         
-        // Title bar dragging
         if (y < 30) {
             guiDragging = 1;
             GetCursorPos(&dragStart);
@@ -324,22 +489,20 @@ LRESULT CALLBACK GuiProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             dragStart.y -= windowRect.top;
         }
         
-        // Left column buttons
         else if (x >= 20 && x <= 140) {
             if (y >= 50 && y <= 80) ESP_ENABLED = !ESP_ENABLED;
             else if (y >= 90 && y <= 120) AIMBOT_ENABLED = !AIMBOT_ENABLED;
             else if (y >= 130 && y <= 160) SHOW_FOV = !SHOW_FOV;
-            else if (y >= 170 && y <= 200) { // Ammo button
+            else if (y >= 170 && y <= 200) {
                 ammo_clicked = 1;
                 ammo_timer = GetTickCount();
             }
-            else if (y >= 210 && y <= 240) { // Health button
+            else if (y >= 210 && y <= 240) {
                 health_clicked = 1;
                 health_timer = GetTickCount();
             }
         }
         
-        // Right column buttons
         else if (x >= 150 && x <= 270) {
             if (y >= 50 && y <= 80) {
                 FOV_SIZE += 10.0f;
@@ -349,8 +512,22 @@ LRESULT CALLBACK GuiProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 FOV_SIZE -= 10.0f;
                 if (FOV_SIZE < 50.0f) FOV_SIZE = 50.0f;
             }
-            else if (y >= 130 && y <= 160) { 
-                // Toggle button - now does nothing, just for UI consistency
+            else if (y >= 130 && y <= 160) {
+                TELEPORT_CLICKED = 1;
+                teleport_timer = GetTickCount();
+            }
+            else if (y >= 170 && y <= 200) {
+              
+                FLY_ENABLED = !FLY_ENABLED;
+                if (FLY_ENABLED) {
+                    enable_fly_hack();
+                } else {
+                    disable_fly_hack();
+                }
+            }
+            else if (y >= 210 && y <= 240) {
+               
+                PostQuitMessage(0);
             }
         }
         InvalidateRect(hwnd, NULL, TRUE);
@@ -382,34 +559,35 @@ LRESULT CALLBACK GuiProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         FillRect(hdc, &clientRect, bgBrush);
         DeleteObject(bgBrush);
         
-        // Title bar
         RECT titleRect = { 0, 0, clientRect.right, 30 };
         HBRUSH titleBrush = CreateSolidBrush(RGB(40, 40, 45));
         FillRect(hdc, &titleRect, titleBrush);
         DeleteObject(titleBrush);
        
-        // Title text
         SetTextColor(hdc, RGB(0, 255, 0));
         SetBkMode(hdc, TRANSPARENT);
         DrawTextA(hdc, "TheGreen x Cheats", -1, &titleRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         
-        // Left column buttons
         draw_button(hdc, 20, 50, 120, 30, ESP_ENABLED ? "ESP: ON - F1" : "ESP: OFF - F1", ESP_ENABLED);
         draw_button(hdc, 20, 90, 120, 30, AIMBOT_ENABLED ? "Aimbot: ON - F2" : "Aimbot: OFF - F2", AIMBOT_ENABLED);
         draw_button(hdc, 20, 130, 120, 30, SHOW_FOV ? "FOV Circle: ON" : "FOV Circle: OFF", SHOW_FOV);
-        draw_button(hdc, 20, 170, 120, 30, ammo_clicked ? "Ammo: 999" : "Ammo Hack", ammo_clicked);
-        draw_button(hdc, 20, 210, 120, 30, health_clicked ? "Health: 999" : "Health Hack", health_clicked);
+        draw_button(hdc, 20, 170, 120, 30, ammo_clicked ? "Ammo: 999M" : "Ammo Hack", ammo_clicked);
+        draw_button(hdc, 20, 210, 120, 30, health_clicked ? "Health: 999M" : "Health Hack", health_clicked);
         
-        // Right column buttons
         draw_button(hdc, 150, 50, 120, 30, "FOV ++", 1);
         draw_button(hdc, 150, 90, 120, 30, "FOV --", 1);
-        draw_button(hdc, 150, 130, 120, 30, "EXIT - F3", 1);
+        draw_button(hdc, 150, 130, 120, 30, TELEPORT_CLICKED ? "Teleporing.." : "Teleport - Caps", TELEPORT_CLICKED);
+        draw_button(hdc, 150, 170, 120, 30, FLY_ENABLED ? "Fly: ON - Ctrl[j,k]" : "Fly: OFF - Ctrl[j,k]", FLY_ENABLED);
+        draw_button(hdc, 150, 210, 120, 30, "EXIT - F3", 0);
         
         EndPaint(hwnd, &ps);
         break;
     }
     
     case WM_DESTROY:
+        if (FLY_ENABLED) {
+            disable_fly_hack();
+        }
         PostQuitMessage(0);
         break;
         
@@ -476,7 +654,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 0;
     }
     
-    // ESP overlay window
     WNDCLASSEXA wcEsp = { sizeof(WNDCLASSEXA) };
     wcEsp.style = CS_HREDRAW | CS_VREDRAW;
     wcEsp.lpfnWndProc = EspProc;
@@ -486,7 +663,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     wcEsp.lpszClassName = "ESPFX";
     RegisterClassExA(&wcEsp);
     
-    // GUI window
     WNDCLASSEXA wcGui = { sizeof(WNDCLASSEXA) };
     wcGui.style = CS_HREDRAW | CS_VREDRAW;
     wcGui.lpfnWndProc = GuiProc;
@@ -499,7 +675,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     RECT gameRect;
     GetWindowRect(gameWnd, &gameRect);
     
-    // Create ESP overlay window (topmost, transparent)
     espWnd = CreateWindowExA(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         "ESPFX", "ESP Overlay",
@@ -513,35 +688,67 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     SetLayeredWindowAttributes(espWnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
     ShowWindow(espWnd, SW_SHOW);
     
-    // Create GUI window (increased height for new buttons)
     guiWnd = CreateWindowExA(
         WS_EX_TOPMOST,
         "GUIWINDOW", "AC ESP v2.0",
         WS_POPUP | WS_VISIBLE,
         guiPos.x, guiPos.y,
-        300, 260,  // Increased height from 200 to 260
+        300, 270,
         NULL, NULL, hInstance, NULL
     );
     
     ShowWindow(guiWnd, SW_SHOW);
 
     MSG msg = { 0 };
+    int lastCaps = 0;
+    int lastCtrl = 0;
+    
     while (1) {
-        // Hotkeys
         if (GetAsyncKeyState(VK_F1) & 1) ESP_ENABLED = !ESP_ENABLED;
         if (GetAsyncKeyState(VK_F2) & 1) AIMBOT_ENABLED = !AIMBOT_ENABLED;
         if (GetAsyncKeyState(VK_F3) & 1) break;
         
-        // Aimbot
+      
+        if ((GetAsyncKeyState(VK_CONTROL) & 1) && !lastCtrl) {
+            FLY_ENABLED = !FLY_ENABLED;
+            if (FLY_ENABLED) {
+                enable_fly_hack();
+            } else {
+                disable_fly_hack();
+            }
+            lastCtrl = 1;
+        }
+        if (!(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
+            lastCtrl = 0;
+        }
+        
+        if ((GetAsyncKeyState(VK_CAPITAL) & 1) && !lastCaps) {
+            TELEPORT_CLICKED = 1;
+            teleport_timer = GetTickCount();
+            lastCaps = 1;
+        }
+        if (!(GetAsyncKeyState(VK_CAPITAL) & 0x8000)) {
+            lastCaps = 0;
+        }
+      
+
+        if (FLY_ENABLED) {
+            adjust_frozen_height();
+        }
+        
         if (AIMBOT_ENABLED && GetForegroundWindow() == gameWnd) {
             aimbot();
         }
         
-        // Apply ammo/health hacks if clicked
+      
+        if (FLY_ENABLED) {
+            freeze_position_hack();
+        }
+        
         write_ammo_once();
         write_health_once();
+        teleport_once();
         
-        // Update ESP overlay position to match game window
         GetWindowRect(gameWnd, &gameRect);
         SetWindowPos(espWnd, NULL,
             gameRect.left, gameRect.top,
@@ -549,11 +756,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             gameRect.bottom - gameRect.top,
             SWP_NOZORDER | SWP_NOACTIVATE);
         
-        // Force redraw of windows
         InvalidateRect(espWnd, NULL, TRUE);
         InvalidateRect(guiWnd, NULL, TRUE);
         
-        // Process window messages
         while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) break;
             TranslateMessage(&msg);
@@ -563,7 +768,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         Sleep(1);
     }
     
-    // Cleanup
+    if (FLY_ENABLED) {
+        disable_fly_hack();
+    }
+    
     DestroyWindow(espWnd);
     DestroyWindow(guiWnd);
     CloseHandle(hProc);
